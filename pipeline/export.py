@@ -61,12 +61,24 @@ def next_rebalance_date(last_date):
     return None
 
 
-def ytd_return(close_series, end_date, base_date='2025-12-31'):
+def ytd_base_date(market, as_of_date):
+    """Prior calendar year's final session in the benchmark's local market.
+
+    The reporting year comes from the China portfolio date, even if the U.S.
+    latest available close is still in the previous year.
+    """
+    year = pd.Timestamp(as_of_date).year - 1
+    zone = ZoneInfo('America/New_York' if market == 'US' else 'Asia/Shanghai')
+    return latest_completed_session(
+        market, datetime(year, 12, 31, 23, 59, 59, tzinfo=zone)).isoformat()
+
+
+def ytd_return(close_series, end_date, base_date):
     """YTD to the exact benchmark session known at the China close."""
     if pd.Timestamp(base_date) not in close_series.index:
         return None
     end_stamp = pd.Timestamp(end_date)
-    if end_stamp not in close_series.index:
+    if end_stamp < pd.Timestamp(base_date) or end_stamp not in close_series.index:
         return None
     start = float(close_series.loc[pd.Timestamp(base_date)])
     end = float(close_series.loc[end_stamp])
@@ -182,6 +194,13 @@ def validate_payload_freshness(payload, *, now=None):
                     or sources[defn['code']]['market'] != defn['market']):
                 raise FreshnessError(f'{defn["code"]}: inconsistent freshness metadata')
         cutoff = china_close(meta['as_of_date'])
+        expected_bases = {b['code']: ytd_base_date(b['market'], meta['as_of_date'])
+                          for b in BENCHMARKS}
+        # Accept legacy metadata only when the single base is correct for every
+        # market, so the current published 2026 artifact can still be checked.
+        actual_bases = meta.get('ytd_base_dates', dict.fromkeys(expected_bases, meta.get('ytd_base_date')))
+        if actual_bases != expected_bases or meta.get('ytd_base_date') != expected_bases['000300']:
+            raise FreshnessError('Inconsistent benchmark YTD base dates')
         for defn in BENCHMARKS:
             code = defn['code']
             source = sources[code]
@@ -279,6 +298,7 @@ def export(output_path, *, now=None):
     dates = [d.strftime('%Y-%m-%d') for d in equity.index]
     comparison_returns = {}
     comparison_ytd = {}
+    ytd_bases = {}
     cutoff = china_close(equity.index[-1])
     for defn in BENCHMARKS:
         code = defn['code']
@@ -286,7 +306,9 @@ def export(output_path, *, now=None):
         expected = latest_completed_session(defn['market'], cutoff).isoformat()
         aligned = comparison_series(raw, equity.index, defn['market'])
         comparison_returns[code] = normalized_return(aligned)
-        comparison_ytd[code] = (ytd_return(raw, expected) if raw is not None else None)
+        ytd_bases[code] = ytd_base_date(defn['market'], equity.index[-1])
+        comparison_ytd[code] = (ytd_return(raw, expected, ytd_bases[code])
+                                if raw is not None else None)
         if raw is None:
             source_dates[code] = {'actual': None, 'expected': expected,
                                   'market': defn['market'], 'status': 'unavailable'}
@@ -314,7 +336,8 @@ def export(output_path, *, now=None):
         'csi300_ytd_pct': comparison_ytd['000300'],
         'sp500_ytd_pct': comparison_ytd['SPX'],
         'ndx100_ytd_pct': comparison_ytd['NDX'],
-        'ytd_base_date': '2025-12-31',
+        'ytd_base_date': ytd_bases['000300'],
+        'ytd_base_dates': ytd_bases,
         'excess_csi300_pct': (round(float(port_ret.iloc[-1] - csi_ret.iloc[-1]), 2)
                               if at_end(csi_ret) is not None else None),
         'excess_sp500_pct': (round(float(port_ret.iloc[-1] - spx_ret.iloc[-1]), 2)

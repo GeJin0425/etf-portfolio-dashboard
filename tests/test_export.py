@@ -131,8 +131,10 @@ def test_post_switch_invalid_strategy_open_is_rejected(invalid_open):
 
 def test_unconfigured_next_calendar_year_fails_explicitly():
     assert export.stale_after('2026-12-30') == '2027-01-01T09:00:00+08:00'
-    with pytest.raises(FreshnessError, match='calendar_unavailable: XSHE: calendar year 2027'):
-        export.stale_after('2026-12-31')
+    assert export.stale_after('2026-12-31') == '2027-01-05T09:00:00+08:00'
+    assert export.stale_after('2027-02-04') == '2027-02-16T09:00:00+08:00'
+    with pytest.raises(FreshnessError, match='calendar_unavailable: XSHE: calendar year 2028'):
+        export.stale_after('2027-12-31')
 
 
 def test_export_replaces_value_sleeve_after_quarter_end(tmp_path, monkeypatch):
@@ -381,3 +383,81 @@ def test_deploy_workflow_gates_artifact_upload_on_freshness_success():
     assert generation < validation < upload < deployment
     assert 'continue-on-error' not in workflow
     assert 'always()' not in workflow
+
+
+def test_2027_rollover_ytd_pending_fill_and_history(tmp_path, monkeypatch):
+    from pipeline.strategy_feed import parse_feed
+    snapshot = fetch.load_pre_q4_snapshot()
+    dates = export.required_cn_dates('2026-09-30', '2027-01-05')
+    closes = {c: _series(dates, p) for c, p in snapshot['prices_at_switch'].items()}
+    closes['159263'] = closes['159263'].iloc[:1]
+    all_dates = pd.DatetimeIndex([pd.Timestamp(d) for d, _ in snapshot['equity']]).append(dates)
+    bench = {}
+    for defn in fetch.BENCHMARKS:
+        code = defn['code']
+        required = sorted({pd.Timestamp('2025-12-31')} | {
+            pd.Timestamp(latest_completed_session(defn['market'], export.china_close(d)))
+            for d in all_dates
+        } | {pd.Timestamp('2026-12-31')})
+        bench[code] = _series(pd.DatetimeIndex(required), BENCH_BASES[code])
+        bench[code].loc['2025-12-31'] = 100
+        bench[code].loc['2026-12-31'] = 120
+        if code == '000300':
+            bench[code].loc['2027-01-04'] = 126
+        else:
+            bench[code].loc['2027-01-04'] = 126
+    run_days = ('2026-12-31', '2027-01-04', '2027-01-05')
+    results = {}
+    for day in run_days:
+        now = datetime.fromisoformat(day + 'T07:00:00+00:00')
+        local = {c: s.loc[:day] for c, s in closes.items()}
+        comps = {b['code']: bench[b['code']].loc[:export.latest_completed_session(
+            b['market'], now).isoformat()] for b in fetch.BENCHMARKS}
+        monkeypatch.setattr(export, 'fetch_all', lambda **kwargs: (local, comps))
+        monkeypatch.setattr(export, 'load_pre_q4_snapshot', lambda: snapshot)
+        sdates = dates[dates <= pd.Timestamp(day)]
+        feed = {
+            'meta': {'as_of_date': day, 'execution_mode': 'next_open',
+                     'strategy_version': 'flow_z20_on_b2_b3__test'},
+            'trades': [] if day == run_days[0] else [{
+                'buy_date': '2027-01-04', 'buy_signal_date': '2026-12-31',
+                'buy_price': 3.5, 'buy_level': 'b1',
+            }],
+            'current_status': {'position_asset': '511260' if day == run_days[0] else '510880'},
+            'series': {'dates': sdates.strftime('%Y-%m-%d').tolist(),
+                       'close': [3.0] * len(sdates)},
+            'signals': [{'date': '2026-12-31', 'pending': day == run_days[0]}],
+        }
+        monkeypatch.setattr(export, 'fetch_feed', lambda as_of: parse_feed(feed, as_of))
+        monkeypatch.setattr(export, 'fetch_strategy_quotes', lambda **kwargs: {
+            '511260': pd.DataFrame({'open': 100.0, 'close': 100.0}, index=sdates),
+        })
+        results[day] = export.export(tmp_path / f'{day}.json', now=now)
+        export.validate_payload_freshness(results[day], now=now)
+    old, jan4, jan5 = (results[d] for d in run_days)
+    assert old['meta']['ytd_base_date'] == '2025-12-31'
+    assert old['meta']['strategy_pending_signal']['date'] == '2026-12-31'
+    assert old['rebalances'][-1]['date'] == '2026-12-31'
+    assert not old['strategy_trades']
+    assert jan4['meta']['ytd_base_dates'] == dict.fromkeys(BENCH_BASES, '2026-12-31')
+    assert jan4['meta']['csi300_ytd_pct'] == 5
+    assert jan4['meta']['sp500_ytd_pct'] == jan4['meta']['ndx100_ytd_pct'] == 0
+    assert jan4['meta']['source_dates']['SPX']['actual'] == '2026-12-31'
+    assert jan5['meta']['sp500_ytd_pct'] == jan5['meta']['ndx100_ytd_pct'] == 5
+    assert jan4['meta']['strategy_asset'] == jan5['meta']['strategy_asset'] == '510880'
+    assert [(t['date'], t['code'], t['action']) for t in jan4['strategy_trades']] == [
+        ('2027-01-04', '511260', '卖出'), ('2027-01-04', '510880', '买入')]
+    assert jan4['strategy_trades'][-1]['price'] == 3.5
+    assert jan5['strategy_trades'] == jan4['strategy_trades']
+    assert jan5['rebalances'] == old['rebalances']
+    assert jan5['series']['portfolio'][:len(old['series']['dates'])] == old['series']['portfolio']
+    jan4['meta']['ytd_base_dates']['SPX'] = '2025-12-31'
+    with pytest.raises(FreshnessError, match='YTD base'):
+        export.validate_payload_freshness(jan4, now=datetime.fromisoformat('2027-01-04T07:00:00+00:00'))
+
+
+def test_2027_ytd_missing_exact_base_does_not_use_old_close():
+    series = pd.Series([100, 126], index=pd.DatetimeIndex(['2025-12-31', '2027-01-04']))
+    base = export.ytd_base_date('US', '2027-01-04')
+    assert base == '2026-12-31'
+    assert export.ytd_return(series, '2027-01-04', base) is None

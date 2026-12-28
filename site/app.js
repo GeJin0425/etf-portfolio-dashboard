@@ -140,10 +140,14 @@ function renderBenchmarkNote(meta) {
   const csi = meta.csi300_ytd_pct == null ? '--' : fmtSigned(meta.csi300_ytd_pct);
   const spx = meta.sp500_ytd_pct == null ? '--' : fmtSigned(meta.sp500_ytd_pct);
   const ndx = meta.ndx100_ytd_pct == null ? '--' : fmtSigned(meta.ndx100_ytd_pct);
+  const baseDates = meta.ytd_base_dates;
+  const baseNote = baseDates && new Set(Object.values(baseDates)).size > 1
+    ? `沪深300 ${baseDates['000300']} / 标普500 ${baseDates.SPX} / 纳斯达克100 ${baseDates.NDX}`
+    : meta.ytd_base_date;
   note.textContent =
     `主图以建仓时各市场最近已收盘交易日为起点；每日按北京时间15:00可得数据对齐。` +
     `最新基准日期：沪深300 ${benchmarkSource(meta, '000300')} · 标普500 ${benchmarkSource(meta, 'SPX')} · 纳斯达克100 ${benchmarkSource(meta, 'NDX')}。` +
-    `价格指数YTD（自${meta.ytd_base_date}）：沪深300 ${csi} · 标普500 ${spx} · 纳斯达克100 ${ndx}。` +
+    `价格指数YTD（自${baseNote}）：沪深300 ${csi} · 标普500 ${spx} · 纳斯达克100 ${ndx}。` +
     `美指为美元价格指数，仅供参考；与人民币ETF组合的收益差未调整汇率、股息和跟踪误差。`;
 }
 
